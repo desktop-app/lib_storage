@@ -9,6 +9,11 @@
 #include "base/openssl_help.h"
 
 namespace Storage {
+namespace {
+
+constexpr auto kProviderCtrMin = size_type(4096);
+
+} // namespace
 
 CtrState::CtrState(bytes::const_span key, bytes::const_span iv) {
 	Expects(key.size() == _key.size());
@@ -23,6 +28,37 @@ void CtrState::process(bytes::span data, int64 offset, Method method) {
 	Expects((data.size() % kBlockSize) == 0);
 	Expects((offset % kBlockSize) == 0);
 
+	const auto blockIndex = offset / kBlockSize;
+	auto iv = incrementedIv(blockIndex);
+
+	if (data.size() >= kProviderCtrMin && data.size() <= INT_MAX) {
+		if (const auto ctx = EVP_CIPHER_CTX_new()) {
+			auto outSize = int(0);
+			const auto ready = EVP_EncryptInit_ex(
+				ctx,
+				EVP_aes_256_ctr(),
+				nullptr,
+				reinterpret_cast<const uchar*>(_key.data()),
+				reinterpret_cast<const uchar*>(iv.data()));
+			auto done = false;
+			if (ready) {
+				done = EVP_EncryptUpdate(
+					ctx,
+					reinterpret_cast<uchar*>(data.data()),
+					&outSize,
+					reinterpret_cast<const uchar*>(data.data()),
+					int(data.size()));
+			}
+			EVP_CIPHER_CTX_free(ctx);
+			if (ready) {
+				(void)done;
+				(void)outSize;
+				Assert(done && (outSize == int(data.size())));
+				return;
+			}
+		}
+	}
+
 	AES_KEY aes;
 	AES_set_encrypt_key(
 		reinterpret_cast<const uchar*>(_key.data()),
@@ -31,8 +67,6 @@ void CtrState::process(bytes::span data, int64 offset, Method method) {
 
 	unsigned char ecountBuf[kBlockSize] = { 0 };
 	unsigned int offsetInBlock = 0;
-	const auto blockIndex = offset / kBlockSize;
-	auto iv = incrementedIv(blockIndex);
 
 	CRYPTO_ctr128_encrypt(
 		reinterpret_cast<const uchar*>(data.data()),
