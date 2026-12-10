@@ -249,7 +249,6 @@ private:
 	int64 _binlogExcessLength = 0;
 	int64 _totalSize = 0;
 	uint64 _minimalEntryTime = 0;
-	size_type _entriesWithMinimalTimeCount = 0;
 
 	base::flat_map<uint8, TaggedSummary> _taggedStats;
 	rpl::event_stream<Stats> _stats;
