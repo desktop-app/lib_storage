@@ -34,6 +34,7 @@ public:
 
 	void open(EncryptionKey &&key, FnMut<void(Error)> &&done);
 	void close(FnMut<void()> &&done);
+	void suspend(FnMut<void()> &&done);
 
 	void put(
 		const Key &key,
@@ -233,11 +234,13 @@ private:
 	void createCleaner();
 	void cleanerDone(Error error);
 	void clearState();
+	bool ensureOpen();
 
 	crl::weak_on_queue<DatabaseObject> _weak;
 	QString _base, _path;
 	Settings _settings;
 	EncryptionKey _key;
+	EncryptionKey _deferredKey;
 	File _binlog;
 	Map _map;
 	std::set<Key> _removing;

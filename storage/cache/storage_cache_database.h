@@ -31,6 +31,7 @@ public:
 
 	void open(EncryptionKey &&key, FnMut<void(Error)> &&done = nullptr);
 	void close(FnMut<void()> &&done = nullptr);
+	void suspend(FnMut<void()> &&done = nullptr);
 
 	void put(
 		const Key &key,

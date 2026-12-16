@@ -44,6 +44,14 @@ void Database::close(FnMut<void()> &&done) {
 	});
 }
 
+void Database::suspend(FnMut<void()> &&done) {
+	_wrapped.with([
+		done = std::move(done)
+	](Implementation &unwrapped) mutable {
+		unwrapped.suspend(std::move(done));
+	});
+}
+
 void Database::waitForCleaner(FnMut<void()> &&done) {
 	_wrapped.with([
 		done = std::move(done)
