@@ -85,7 +85,7 @@ DatabaseObject::DatabaseObject(
 }
 
 void DatabaseObject::reconfigure(const Settings &settings) {
-	Expects(_key.empty());
+	Expects(_key.empty() && _deferredKey.empty());
 
 	_settings = settings;
 	checkSettings();
@@ -626,7 +626,7 @@ void DatabaseObject::pushStatsDelayed() {
 }
 
 void DatabaseObject::pushStats() {
-	if (_stats.has_consumers()) {
+	if (_stats.has_consumers() && _deferredKey.empty()) {
 		_stats.fire(collectStats());
 	}
 }
@@ -710,12 +710,40 @@ void DatabaseObject::compactorFail() {
 }
 
 void DatabaseObject::close(FnMut<void()> &&done) {
+	_deferredKey = {};
 	if (_binlog.isOpen()) {
 		writeBundles();
 		_binlog.close();
 	}
 	invokeCallback(done);
 	clearState();
+}
+
+void DatabaseObject::suspend(FnMut<void()> &&done) {
+	if (_binlog.isOpen()) {
+		writeBundles();
+		_binlog.close();
+		auto key = std::move(_key);
+		clearState();
+		_deferredKey = std::move(key);
+	}
+	invokeCallback(done);
+}
+
+bool DatabaseObject::ensureOpen() {
+	if (_binlog.isOpen()) {
+		return true;
+	}
+	if (_deferredKey.empty()) {
+		return false;
+	}
+	auto key = std::move(_deferredKey);
+	const auto error = openSomeBinlog(std::move(key));
+	if (error.type != Error::Type::None) {
+		close(nullptr);
+		return false;
+	}
+	return _binlog.isOpen();
 }
 
 void DatabaseObject::clearState() {
@@ -731,6 +759,7 @@ void DatabaseObject::clearState() {
 	_minimalEntryTime = 0;
 	_taggedStats = {};
 	_pushingStats = false;
+	_clearingStale = false;
 	_writeBundlesTimer.cancel();
 	_pruneTimer.cancel();
 	_compactor = CompactorWrap();
@@ -740,7 +769,7 @@ void DatabaseObject::put(
 		const Key &key,
 		TaggedValue &&value,
 		FnMut<void(Error)> &&done) {
-	if (!_binlog.isOpen()) {
+	if (!ensureOpen()) {
 		invokeCallback(done, ioError(versionPath()));
 		return;
 	}
@@ -941,6 +970,7 @@ Error DatabaseObject::writeExistingPlace(
 void DatabaseObject::get(
 		const Key &key,
 		FnMut<void(TaggedValue&&)> &&done) {
+	ensureOpen();
 	const auto i = _map.find(key);
 	if (i == _map.end()) {
 		invokeCallback(done, TaggedValue());
@@ -1012,7 +1042,7 @@ void DatabaseObject::recordEntryAccess(const Key &key) {
 }
 
 void DatabaseObject::remove(const Key &key, FnMut<void(Error)> &&done) {
-	if (!_binlog.isOpen()) {
+	if (!ensureOpen()) {
 		invokeCallback(done, ioError(versionPath()));
 		return;
 	}
@@ -1037,6 +1067,10 @@ void DatabaseObject::putIfEmpty(
 		const Key &key,
 		TaggedValue &&value,
 		FnMut<void(Error)> &&done) {
+	if (!ensureOpen()) {
+		invokeCallback(done, ioError(versionPath()));
+		return;
+	}
 	if (_map.find(key) != end(_map)) {
 		invokeCallback(done, Error::NoError());
 		return;
@@ -1048,6 +1082,10 @@ void DatabaseObject::copyIfEmpty(
 		const Key &from,
 		const Key &to,
 		FnMut<void(Error)> &&done) {
+	if (!ensureOpen()) {
+		invokeCallback(done, ioError(versionPath()));
+		return;
+	}
 	if (_map.find(to) != end(_map)) {
 		invokeCallback(done, Error::NoError());
 		return;
@@ -1061,6 +1099,7 @@ void DatabaseObject::moveIfEmpty(
 		const Key &from,
 		const Key &to,
 		FnMut<void(Error)> &&done) {
+	ensureOpen();
 	if (_map.find(to) != end(_map)) {
 		invokeCallback(done, Error::NoError());
 		return;
@@ -1086,6 +1125,7 @@ void DatabaseObject::moveIfEmpty(
 }
 
 rpl::producer<Stats> DatabaseObject::stats() const {
+	const_cast<DatabaseObject*>(this)->ensureOpen();
 	return _stats.events_starting_with(collectStats());
 }
 
@@ -1236,7 +1276,9 @@ void DatabaseObject::checkCompactor() {
 }
 
 void DatabaseObject::clear(FnMut<void(Error)> &&done) {
-	auto key = std::move(_key);
+	auto key = !_key.empty()
+		? std::move(_key)
+		: std::move(_deferredKey);
 	if (!key.empty()) {
 		close(nullptr);
 	}
@@ -1254,6 +1296,7 @@ void DatabaseObject::clear(FnMut<void(Error)> &&done) {
 }
 
 void DatabaseObject::clearByTag(uint8 tag, FnMut<void(Error)> &&done) {
+	ensureOpen();
 	const auto hadStale = !_stale.empty();
 	for (const auto &[key, entry] : _map) {
 		if (entry.tag == tag) {
